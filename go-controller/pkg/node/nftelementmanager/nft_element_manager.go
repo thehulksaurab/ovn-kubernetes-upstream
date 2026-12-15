@@ -73,6 +73,8 @@ func (c *Controller) Delete(elem *knftables.Element) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, existing := range c.elements {
+		// Match the value too: an element with the same key but a newer value
+		// must not be removed by a delayed delete for the old value.
 		if elementsEqual(existing.elem, elem) {
 			c.elements[i].delete = true
 			return c.reconcile()
@@ -140,22 +142,16 @@ func (c *Controller) doReconcile(pruneOwnedMaps bool) error {
 
 	tx := nft.NewTransaction()
 	actualElements := make(map[string][]*knftables.Element)
-	for mapName := range c.ownedMaps {
+	mapsToList := c.ownedMaps.Clone()
+	for _, e := range c.elements {
+		mapsToList.Insert(e.elem.Map)
+	}
+	for mapName := range mapsToList {
 		actual, err := nft.ListElements(context.TODO(), "map", mapName)
 		if err != nil && !knftables.IsNotFound(err) {
 			return fmt.Errorf("failed to list elements in map %s: %w", mapName, err)
 		}
 		actualElements[mapName] = actual
-	}
-	for _, e := range c.elements {
-		if _, ok := actualElements[e.elem.Map]; ok {
-			continue
-		}
-		actual, err := nft.ListElements(context.TODO(), "map", e.elem.Map)
-		if err != nil && !knftables.IsNotFound(err) {
-			return fmt.Errorf("failed to list elements in map %s: %w", e.elem.Map, err)
-		}
-		actualElements[e.elem.Map] = actual
 	}
 
 	elementsToKeep := make([]element, 0, len(c.elements))
@@ -185,14 +181,7 @@ func (c *Controller) doReconcile(pruneOwnedMaps bool) error {
 
 	if pruneOwnedMaps {
 		for mapName := range c.ownedMaps {
-			existing, err := nft.ListElements(context.TODO(), "map", mapName)
-			if err != nil {
-				if knftables.IsNotFound(err) {
-					continue
-				}
-				return err
-			}
-			for _, existingElem := range existing {
+			for _, existingElem := range actualElements[mapName] {
 				if !c.isTracked(existingElem) {
 					klog.Infof("NFT element manager: deleting stale element in map %s: key=%v", mapName, existingElem.Key)
 					tx.Delete(existingElem)
